@@ -177,3 +177,29 @@ Issues and PRs welcome! If you’ve got ideas for smarter cleanup rules or integ
 MIT © GeeJay
 
 ---
+
+## Next.js App Router (preview)
+
+The regular React import continues to work. For an App Router client component:
+
+```tsx
+'use client';
+import { useFeatureFlags } from '@geejay/use-feature-flags/next';
+
+export function Banner() {
+  const { isActive, loading } = useFeatureFlags('YOUR_BROWSER_API_KEY');
+  if (loading) return null;
+  return isActive('show-announcement') ? <p>Announcement</p> : null;
+}
+```
+
+Initialize with the browser API key once; other mounted components can call
+`useFeatureFlags()`. An optional second argument selects the environment.
+The hook starts browser requests after mounting and returns loading state during
+server rendering. Use only keys intended for browser exposure. This hook controls
+UI visibility and is not a server authorization mechanism.
+
+For preview releases, build with `npm run build` and publish with an explicit
+non-default tag, for example `npm publish --tag nextjs-beta`. A Git branch alone
+does not publish a package. The existing tag-triggered workflow publishes to the
+default npm tag, so do not create a matching release tag for this preview.
