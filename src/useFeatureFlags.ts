@@ -1,135 +1,140 @@
+'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { FeatureFlag, featureFlagsAtom } from './store';
-import { useAtom } from 'jotai';
+import { useEffect, useState } from 'react';
+import { useSetAtom } from 'jotai';
+import { featureFlagsAtom, getApiKey, setApiKey, type FeatureFlag } from './store';
 import { getSupabase, DEFAULT_SUPABASE_URL } from './supabaseClient';
 
 const EDGE_FN_URL = `${DEFAULT_SUPABASE_URL}/functions/v1/get-feature-flags`;
 
+type FlagState = { flags: FeatureFlag[]; loading: boolean };
+type Listener = (state: FlagState) => void;
+const initialState = (): FlagState => ({ flags: [], loading: true });
 
-
-
-type FlagState = {
-  flags: FeatureFlag[];
-  loading: boolean;
+// These registries are used only inside effects in the browser. Each environment
+// and key has its own subscription, and the last subscriber releases it.
+type Entry = {
+  state: FlagState;
+  listeners: Set<Listener>;
+  stop: () => void;
 };
+const entries = new Map<string, Entry>();
+const keyListeners = new Set<() => void>();
 
-let initialized = false;
-
-export function useFeatureFlags(
-  passedKey?: string,
-  environment = window?.location?.hostname || 'localhost'
-) {
-  const sanitizedEnvironment = useMemo(
-    () => environment.replace(/:\d+$/, ''),
-    [environment]
-  );
-  const [state, setState] = useAtom(featureFlagsAtom);
-  const [envId, setEnvId] = useState<number | null>(null);
-  const debounceTimeout = useRef<NodeJS.Timeout | null>(null);
-  const cleanupRef = useRef<(() => void) | null>(null);
-
-  const apiKey = passedKey;
-
-  useEffect(() => {
-   process.env.DEBUG && console.log(
-      '[use-feature-flags] initializing',
-      `environment: ${sanitizedEnvironment}`,
-      `apiKey provided: ${Boolean(apiKey)}`
-    );
-  }, [sanitizedEnvironment, apiKey]);
-  const supabase = getSupabase();
-
-  const fetchFlags = async () => {
-    setState((prev) => ({ ...prev, loading: true }));
-
-    console.log('[use-feature-flags] fetching flags for', sanitizedEnvironment);
-
-    try {
-      const res = await fetch(EDGE_FN_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-           ...(apiKey ? { 'api-key': apiKey } : {}),
-        },
-        body: JSON.stringify({ environment: sanitizedEnvironment }),
-      });
-
-      const json = await res.json();
-      if (!res.ok) {
-        console.warn('Edge function error:', json?.error || res.statusText);
-        setState({ flags: [], loading: false });
-        return;
+function subscribe(apiKey: string, environment: string, listener: Listener) {
+  const id = JSON.stringify([apiKey, environment]);
+  let entry = entries.get(id);
+  if (!entry) {
+    let active = true;
+    let request = 0;
+    let channel: ReturnType<ReturnType<typeof getSupabase>['channel']> | undefined;
+    let channelEnv: number | undefined;
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const listeners = new Set<Listener>();
+    const created: Entry = {
+      state: initialState(),
+      listeners,
+      stop: () => {
+        active = false;
+        if (debounce !== undefined) clearTimeout(debounce);
+        if (channel) void getSupabase().removeChannel(channel);
+      },
+    };
+    const publish = (state: FlagState) => {
+      if (!active) return;
+      created.state = state;
+      listeners.forEach((fn) => fn(state));
+    };
+    const fetchFlags = async () => {
+      const current = ++request;
+      try {
+        const response = await fetch(EDGE_FN_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'api-key': apiKey },
+          body: JSON.stringify({ environment }),
+        });
+        if (!response.ok) throw new Error('Flag request failed');
+        const data: { flags?: FeatureFlag[] } = await response.json();
+        if (!active || current !== request) return;
+        const flags = Array.isArray(data.flags) ? data.flags : [];
+        publish({ flags, loading: false });
+        const envId = (flags[0] as (FeatureFlag & { environment_id?: number }) | undefined)?.environment_id;
+        if (envId !== undefined && envId !== channelEnv) {
+          if (channel) void getSupabase().removeChannel(channel);
+          channelEnv = envId;
+          channel = getSupabase()
+            .channel(`flags-${environment}-${envId}`)
+            .on('postgres_changes', {
+              event: '*', schema: 'public', table: 'feature_flags',
+              filter: `environment_id=eq.${envId}`,
+            }, () => {
+              if (debounce !== undefined) clearTimeout(debounce);
+              debounce = setTimeout(() => { void fetchFlags(); }, 300);
+            })
+            .subscribe();
+        }
+      } catch {
+        if (active && current === request) publish({ flags: [], loading: false });
       }
-
-      const flags = json.flags || [];
-      setState({ flags, loading: false });
-      console.log('[use-feature-flags] fetched flags', flags);
-
-      // Store environment_id from first flag (assumes all have same env)
-      if (flags.length > 0 && flags[0].environment_id) {
-        setEnvId(flags[0].environment_id);
-      }
-    } catch (err: any) {
-      console.error('Error fetching flags:', err.message);
-      setState({ flags: [], loading: false });
+    };
+    entries.set(id, created);
+    entry = created;
+    // Defer until the listener has been added.
+    void fetchFlags();
+  }
+  entry.listeners.add(listener);
+  listener(entry.state);
+  const current = entry;
+  return () => {
+    current.listeners.delete(listener);
+    if (current.listeners.size === 0) {
+      current.stop();
+      if (entries.get(id) === current) entries.delete(id);
     }
   };
+}
+
+/** React hook. Browser I/O starts after mount, including in Next.js. */
+export function useFeatureFlags(passedKey?: string, environment?: string) {
+  const [state, setState] = useState<FlagState>(initialState);
+  const setLegacyState = useSetAtom(featureFlagsAtom);
 
   useEffect(() => {
-    if (!apiKey || initialized) return;
-    initialized = true;
-
-    fetchFlags();
-
-    return () => {
-      if (debounceTimeout.current) clearTimeout(debounceTimeout.current);
-      if (cleanupRef.current) cleanupRef.current();
+    if (passedKey && getApiKey() !== passedKey) {
+      setApiKey(passedKey);
+      keyListeners.forEach((notify) => notify());
+    }
+    let unsubscribe: (() => void) | undefined;
+    const connect = () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      const key = passedKey || getApiKey();
+      if (!key) {
+        const empty = { flags: [], loading: true };
+        setState(empty);
+        setLegacyState(empty);
+        return;
+      }
+      const host = environment || window.location.hostname || 'localhost';
+      const normalized = host.replace(/:[0-9]+$/, '');
+      setState(initialState());
+      unsubscribe = subscribe(key, normalized, (next) => {
+        setState(next);
+        // Preserve the exported atom for existing consumers.
+        setLegacyState(next);
+      });
     };
-  }, [sanitizedEnvironment, apiKey]);
-
-  // Subscribe to flag changes for the correct environment
-  useEffect(() => {
-    if (!envId) return;
-
-    const channel = supabase
-      .channel(`flags-${sanitizedEnvironment}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'feature_flags',
-          filter: `environment_id=eq.${envId}`,
-        },
-        () => {
-          if (debounceTimeout.current) clearTimeout(debounceTimeout.current);
-          debounceTimeout.current = setTimeout(fetchFlags, 300);
-        }
-      )
-      .subscribe();
-
-    if (cleanupRef.current) cleanupRef.current();
-    cleanupRef.current = () => supabase.removeChannel(channel);
-
+    keyListeners.add(connect);
+    connect();
     return () => {
-      if (debounceTimeout.current) clearTimeout(debounceTimeout.current);
-      supabase.removeChannel(channel);
+      keyListeners.delete(connect);
+      unsubscribe?.();
     };
-  }, [envId]);
+  }, [passedKey, environment, setLegacyState]);
 
   return {
-    isActive: (key: string) => {
-      const active = state.flags.some((f) => f.key === key && f.enabled === true);
-      process.env.DEBUG && console.log('[use-feature-flags] isActive', key, active);
-      return active;
-    },
+    isActive: (key: string) => state.flags.some((flag) => flag.key === key && flag.enabled === true),
     flags: state.flags,
     loading: state.loading,
   };
 }
-
-
-
-
-
