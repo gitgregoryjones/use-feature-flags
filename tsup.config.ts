@@ -1,4 +1,3 @@
-// tsup.config.ts
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
@@ -9,7 +8,9 @@ export default defineConfig({
   clean: true,
   target: 'es2019',
   platform: 'browser',
-  external: ['react'], // only react is external; supabase & jotai ship with the lib
+  external: ['react'],
   treeshake: true,
-  tsconfig: 'tsconfig.json'
+  tsconfig: 'tsconfig.json',
+  // Preserve the client boundary in both published formats for Next.js App Router.
+  banner: { js: "'use client';" },
 });
